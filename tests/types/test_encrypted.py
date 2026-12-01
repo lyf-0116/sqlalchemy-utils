@@ -1,3 +1,4 @@
+import base64
 import random
 import string
 from datetime import date, datetime, time
@@ -296,6 +297,16 @@ class EncryptedTypeTestCase:
     def test_json(self, user, user_json):
         assert user.json == user_json
 
+    def test_decrypt_raises_value_error_with_invalid_key(self, session, Team):
+        self._team_key = 'one'
+        team = Team(key=self._team_key, name='One')
+        session.add(team)
+        session.commit()
+
+        self._team_key = 'notone'
+        with pytest.raises(ValueError):
+            assert team.name == 'One'
+
     def test_lookup_key(self, session, Team):
         # Add teams
         self._team_key = 'one'
@@ -373,16 +384,6 @@ class TestAesEncryptedTypeTestcaseWithNaivePadding(AesEncryptedTypeTestCase):
     def padding_mechanism(self):
         return 'naive'
 
-    def test_decrypt_raises_value_error_with_invalid_key(self, session, Team):
-        self._team_key = 'one'
-        team = Team(key=self._team_key, name='One')
-        session.add(team)
-        session.commit()
-
-        self._team_key = 'notone'
-        with pytest.raises(ValueError):
-            assert team.name == 'One'
-
 
 class TestFernetEncryptedTypeTestCase(EncryptedTypeTestCase):
     @pytest.fixture
@@ -459,67 +460,110 @@ class TestDatetimeHandler:
 
 
 @pytest.mark.skipif('cryptography is None')
+class TestAesEngine:
+    KEY = 'secretkey1234'
+    OTHER_KEY = 'othersecretkey'
+
+    def setup_method(self):
+        self.engine = AesEngine()
+        self.engine._set_padding_mechanism('pkcs5')
+
+    def test_roundtrip(self):
+        encrypted = self.engine.encrypt('abcdefgh', self.KEY)
+        assert self.engine.decrypt(encrypted, self.KEY) == 'abcdefgh'
+
+    def test_same_key_and_plaintext_give_same_ciphertext(self):
+        # Equality lookups on encrypted columns rely on this.
+        assert self.engine.encrypt('abcdefgh', self.KEY) == \
+            self.engine.encrypt('abcdefgh', self.KEY)
+
+    def test_different_keys_give_different_ciphertexts(self):
+        assert self.engine.encrypt('abcdefgh', self.KEY) != \
+            self.engine.encrypt('abcdefgh', self.OTHER_KEY)
+
+    def test_decrypt_with_different_key_raises_value_error(self):
+        encrypted = self.engine.encrypt('abcdefgh', self.KEY)
+        with pytest.raises(ValueError):
+            self.engine.decrypt(encrypted, self.OTHER_KEY)
+
+    def test_shared_engine_instance_does_not_leak_keys(self):
+        encrypted1 = self.engine.encrypt('abcdefgh', self.KEY)
+        encrypted2 = self.engine.encrypt('abcdefgh', self.OTHER_KEY)
+        assert self.engine.decrypt(encrypted1, self.KEY) == 'abcdefgh'
+        assert self.engine.decrypt(encrypted2, self.OTHER_KEY) == 'abcdefgh'
+        with pytest.raises(ValueError):
+            self.engine.decrypt(encrypted1, self.OTHER_KEY)
+
+
+@pytest.mark.skipif('cryptography is None')
 class TestAesGcmEngine:
     KEY = b'0123456789ABCDEF'
+    OTHER_KEY = b'FEDCBA9876543210'
+    FINGERPRINT_BYTES = AesGcmEngine.KEY_FINGERPRINT_BYTES
+    IV_BYTES = AesGcmEngine.IV_BYTES_NEEDED
+    TAG_BYTES = AesGcmEngine.TAG_SIZE_BYTES
 
     def setup_method(self):
         self.engine = AesGcmEngine()
-        self.engine._initialize_engine(TestAesGcmEngine.KEY)
+
+    def _modify_byte(self, encrypted, pos):
+        raw = bytearray(base64.b64decode(encrypted))
+        raw[pos] ^= 1
+        return base64.b64encode(bytes(raw)).decode('utf-8')
 
     def test_roundtrip(self):
         for number in range(0, 36):
             plaintext = '0123456789abcdefghijklmnopqrstuvwxyz'[:number]
-            encrypted = self.engine.encrypt(plaintext)
-            decrypted = self.engine.decrypt(encrypted)
+            encrypted = self.engine.encrypt(plaintext, self.KEY)
+            decrypted = self.engine.decrypt(encrypted, self.KEY)
             assert plaintext == decrypted, (
                 "Round-trip failed for len: %d" % number
             )
 
-    def test_modified_iv_fails_to_decrypt(self):
-        plaintext = 'abcdefgh'
-        encrypted = self.engine.encrypt(plaintext)
-        # 3rd char will be IV. Modify it
-        POS = 3
-        encrypted = encrypted[:POS] + \
-            ('A' if encrypted[POS] != 'A' else 'B') + \
-            encrypted[POS + 1:]
+    def test_modified_fingerprint_fails_to_decrypt(self):
+        encrypted = self.engine.encrypt('abcdefgh', self.KEY)
+        encrypted = self._modify_byte(encrypted, 0)
         with pytest.raises(InvalidCiphertextError):
-            self.engine.decrypt(encrypted)
+            self.engine.decrypt(encrypted, self.KEY)
+
+    def test_modified_iv_fails_to_decrypt(self):
+        encrypted = self.engine.encrypt('abcdefgh', self.KEY)
+        encrypted = self._modify_byte(encrypted, self.FINGERPRINT_BYTES)
+        with pytest.raises(InvalidCiphertextError):
+            self.engine.decrypt(encrypted, self.KEY)
 
     def test_modified_tag_fails_to_decrypt(self):
-        plaintext = 'abcdefgh'
-        encrypted = self.engine.encrypt(plaintext)
-        # 19th char will be tag. Modify it
-        POS = 19
-        encrypted = encrypted[:POS] + \
-            ('A' if encrypted[POS] != 'A' else 'B') + \
-            encrypted[POS + 1:]
+        encrypted = self.engine.encrypt('abcdefgh', self.KEY)
+        encrypted = self._modify_byte(
+            encrypted, self.FINGERPRINT_BYTES + self.IV_BYTES
+        )
         with pytest.raises(InvalidCiphertextError):
-            self.engine.decrypt(encrypted)
+            self.engine.decrypt(encrypted, self.KEY)
 
     def test_modified_ciphertext_fails_to_decrypt(self):
-        plaintext = 'abcdefgh'
-        encrypted = self.engine.encrypt(plaintext)
-        # 43rd char will be ciphertext. Modify it
-        POS = 43
-        encrypted = encrypted[:POS] + \
-            ('A' if encrypted[POS] != 'A' else 'B') + \
-            encrypted[POS + 1:]
+        encrypted = self.engine.encrypt('abcdefgh', self.KEY)
+        encrypted = self._modify_byte(
+            encrypted, self.FINGERPRINT_BYTES + self.IV_BYTES + self.TAG_BYTES
+        )
         with pytest.raises(InvalidCiphertextError):
-            self.engine.decrypt(encrypted)
+            self.engine.decrypt(encrypted, self.KEY)
 
     def test_too_short_ciphertext_fails_to_decrypt(self):
-        plaintext = 'abcdefgh'
-        encrypted = self.engine.encrypt(plaintext)[:20]
+        encrypted = self.engine.encrypt('abcdefgh', self.KEY)[:20]
         with pytest.raises(InvalidCiphertextError):
-            self.engine.decrypt(encrypted)
+            self.engine.decrypt(encrypted, self.KEY)
+
+    def test_decrypt_with_different_key_fails(self):
+        encrypted = self.engine.encrypt('abcdefgh', self.KEY)
+        with pytest.raises(InvalidCiphertextError):
+            self.engine.decrypt(encrypted, self.OTHER_KEY)
 
     def test_different_ciphertexts_each_time(self):
         plaintext = 'abcdefgh'
-        encrypted1 = self.engine.encrypt(plaintext)
-        encrypted2 = self.engine.encrypt(plaintext)
-        assert self.engine.decrypt(encrypted1) == \
-            self.engine.decrypt(encrypted2)
+        encrypted1 = self.engine.encrypt(plaintext, self.KEY)
+        encrypted2 = self.engine.encrypt(plaintext, self.KEY)
+        assert self.engine.decrypt(encrypted1, self.KEY) == \
+            self.engine.decrypt(encrypted2, self.KEY)
         # The following has a very low probability of failing
         # accidentally (2^-96)
         assert encrypted1 != encrypted2

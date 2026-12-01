@@ -63,7 +63,8 @@ class OneAndZeroesPadding(Padding):
     """Provide the one and zeroes padding and unpadding.
 
     This mechanism pads with 0x80 followed by zero bytes.
-    For unpadding it strips off all trailing zero bytes and the 0x80 byte.
+    For unpadding it strips off all trailing zero bytes and the single
+    0x80 byte that precedes them.
     """
 
     BYTE_80 = 0x80
@@ -81,8 +82,17 @@ class OneAndZeroesPadding(Padding):
         return value_with_padding
 
     def unpad(self, value):
+        if not value or len(value) % self.block_size != 0:
+            raise InvalidPaddingError()
         value_without_padding = value.rstrip(bytes((self.BYTE_00,)))
-        value_without_padding = value_without_padding.rstrip(bytes((self.BYTE_80,)))
+        if not value_without_padding:
+            raise InvalidPaddingError()
+        last_byte = value_without_padding[-1]
+        if isinstance(value_without_padding, str):
+            last_byte = ord(last_byte)
+        if last_byte != self.BYTE_80:
+            raise InvalidPaddingError()
+        value_without_padding = value_without_padding[:-1]
 
         return value_without_padding
 
@@ -109,10 +119,21 @@ class ZeroesPadding(Padding):
         return value_with_padding
 
     def unpad(self, value):
+        if not value or len(value) % self.block_size != 0:
+            raise InvalidPaddingError()
         if isinstance(value, bytes):
             padding_length = value[-1]
         if isinstance(value, str):
             padding_length = ord(value[-1])
+        if padding_length == 0 or padding_length > self.block_size:
+            raise InvalidPaddingError()
+        if padding_length > 1:
+            if isinstance(value, str):
+                zeroes = chr(self.BYTE_00) * (padding_length - 1)
+            else:
+                zeroes = bytes((self.BYTE_00,)) * (padding_length - 1)
+            if value[-padding_length:-1] != zeroes:
+                raise InvalidPaddingError()
         value_without_padding = value[0:-padding_length]
 
         return value_without_padding
@@ -133,6 +154,8 @@ class NaivePadding(Padding):
         return value_with_padding
 
     def unpad(self, value):
+        if not value or len(value) % self.block_size != 0:
+            raise InvalidPaddingError()
         value_without_padding = value.rstrip(self.CHARACTER)
 
         return value_without_padding

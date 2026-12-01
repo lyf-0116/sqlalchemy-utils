@@ -1,5 +1,6 @@
 import base64
 import datetime
+import hmac
 import json
 import os
 import warnings
@@ -30,7 +31,7 @@ except ImportError:
     pass
 
 
-class InvalidCiphertextError(Exception):
+class InvalidCiphertextError(ValueError):
     pass
 
 
@@ -39,21 +40,37 @@ class EncryptionDecryptionBaseEngine:
 
     This class must be sub-classed in order to create
     new engines.
+
+    Engines are stateless with respect to keys: the key is passed to
+    ``encrypt`` and ``decrypt`` on every call and the derived key material
+    is computed fresh each time, so a single engine instance can safely be
+    shared across threads and across rows using different keys.
     """
 
-    def _update_key(self, key):
+    KEY_FINGERPRINT_BYTES = 8
+
+    def _derive_key(self, key):
         if isinstance(key, str):
             key = key.encode()
         digest = hashes.Hash(hashes.SHA256(), backend=default_backend())
         digest.update(key)
-        engine_key = digest.finalize()
+        return digest.finalize()
 
-        self._initialize_engine(engine_key)
+    def _key_fingerprint(self, engine_key):
+        """Return a fingerprint of the derived key.
 
-    def encrypt(self, value):
+        The fingerprint is computed from the key only. It carries no key
+        generation or rotation information, so the same key always produces
+        the same fingerprint.
+        """
+        digest = hashes.Hash(hashes.SHA256(), backend=default_backend())
+        digest.update(engine_key)
+        return digest.finalize()[: self.KEY_FINGERPRINT_BYTES]
+
+    def encrypt(self, value, key):
         raise NotImplementedError('Subclasses must implement this!')
 
-    def decrypt(self, value):
+    def decrypt(self, value, key):
         raise NotImplementedError('Subclasses must implement this!')
 
 
@@ -73,12 +90,14 @@ class AesEngine(EncryptionDecryptionBaseEngine):
 
     BLOCK_SIZE = 16
 
-    def _initialize_engine(self, parent_class_key):
-        self.secret_key = parent_class_key
-        self.iv = self.secret_key[:16]
-        self.cipher = Cipher(
-            algorithms.AES(self.secret_key),
-            modes.CBC(self.iv),
+    def _cipher(self, secret_key):
+        # The IV is deterministically derived from the key so that the same
+        # key and plaintext always produce the same ciphertext, which keeps
+        # equality lookups on encrypted columns working.
+        iv = secret_key[: self.BLOCK_SIZE]
+        return Cipher(
+            algorithms.AES(secret_key),
+            modes.CBC(iv),
             backend=default_backend(),
         )
 
@@ -98,23 +117,30 @@ class AesEngine(EncryptionDecryptionBaseEngine):
         padding_class = PADDING_MECHANISM[padding_mechanism]
         self.padding_engine = padding_class(self.BLOCK_SIZE)
 
-    def encrypt(self, value):
+    def encrypt(self, value, key):
         if not isinstance(value, str):
             value = repr(value)
         if isinstance(value, str):
             value = str(value)
         value = value.encode()
         value = self.padding_engine.pad(value)
-        encryptor = self.cipher.encryptor()
+        secret_key = self._derive_key(key)
+        encryptor = self._cipher(secret_key).encryptor()
         encrypted = encryptor.update(value) + encryptor.finalize()
+        encrypted = self._key_fingerprint(secret_key) + encrypted
         encrypted = base64.b64encode(encrypted)
         return encrypted.decode('utf-8')
 
-    def decrypt(self, value):
+    def decrypt(self, value, key):
         if isinstance(value, str):
             value = str(value)
-        decryptor = self.cipher.decryptor()
+        secret_key = self._derive_key(key)
         decrypted = base64.b64decode(value)
+        fingerprint = decrypted[: self.KEY_FINGERPRINT_BYTES]
+        decrypted = decrypted[self.KEY_FINGERPRINT_BYTES :]
+        if not hmac.compare_digest(fingerprint, self._key_fingerprint(secret_key)):
+            raise ValueError('Invalid decryption key')
+        decryptor = self._cipher(secret_key).decryptor()
         decrypted = decryptor.update(decrypted) + decryptor.finalize()
         decrypted = self.padding_engine.unpad(decrypted)
         if not isinstance(decrypted, str):
@@ -143,38 +169,53 @@ class AesGcmEngine(EncryptionDecryptionBaseEngine):
     IV_BYTES_NEEDED = 12
     TAG_SIZE_BYTES = BLOCK_SIZE
 
-    def _initialize_engine(self, parent_class_key):
-        self.secret_key = parent_class_key
-
-    def encrypt(self, value):
+    def encrypt(self, value, key):
         if not isinstance(value, str):
             value = repr(value)
         if isinstance(value, str):
             value = str(value)
         value = value.encode()
+        secret_key = self._derive_key(key)
         iv = os.urandom(self.IV_BYTES_NEEDED)
         cipher = Cipher(
-            algorithms.AES(self.secret_key), modes.GCM(iv), backend=default_backend()
+            algorithms.AES(secret_key), modes.GCM(iv), backend=default_backend()
         )
         encryptor = cipher.encryptor()
         encrypted = encryptor.update(value) + encryptor.finalize()
         assert len(encryptor.tag) == self.TAG_SIZE_BYTES
-        encrypted = base64.b64encode(iv + encryptor.tag + encrypted)
+        encrypted = base64.b64encode(
+            self._key_fingerprint(secret_key) + iv + encryptor.tag + encrypted
+        )
         return encrypted.decode('utf-8')
 
-    def decrypt(self, value):
+    def decrypt(self, value, key):
         if isinstance(value, str):
             value = str(value)
+        secret_key = self._derive_key(key)
         decrypted = base64.b64decode(value)
-        if len(decrypted) < self.IV_BYTES_NEEDED + self.TAG_SIZE_BYTES:
+        min_length = (
+            self.KEY_FINGERPRINT_BYTES + self.IV_BYTES_NEEDED + self.TAG_SIZE_BYTES
+        )
+        if len(decrypted) < min_length:
             raise InvalidCiphertextError()
-        iv = decrypted[: self.IV_BYTES_NEEDED]
-        tag = decrypted[
-            self.IV_BYTES_NEEDED : self.IV_BYTES_NEEDED + self.TAG_SIZE_BYTES
+        fingerprint = decrypted[: self.KEY_FINGERPRINT_BYTES]
+        if not hmac.compare_digest(fingerprint, self._key_fingerprint(secret_key)):
+            raise InvalidCiphertextError()
+        iv = decrypted[
+            self.KEY_FINGERPRINT_BYTES : self.KEY_FINGERPRINT_BYTES
+            + self.IV_BYTES_NEEDED
         ]
-        decrypted = decrypted[self.IV_BYTES_NEEDED + self.TAG_SIZE_BYTES :]
+        tag = decrypted[
+            self.KEY_FINGERPRINT_BYTES
+            + self.IV_BYTES_NEEDED : self.KEY_FINGERPRINT_BYTES
+            + self.IV_BYTES_NEEDED
+            + self.TAG_SIZE_BYTES
+        ]
+        decrypted = decrypted[
+            self.KEY_FINGERPRINT_BYTES + self.IV_BYTES_NEEDED + self.TAG_SIZE_BYTES :
+        ]
         cipher = Cipher(
-            algorithms.AES(self.secret_key),
+            algorithms.AES(secret_key),
             modes.GCM(iv, tag),
             backend=default_backend(),
         )
@@ -194,23 +235,28 @@ class AesGcmEngine(EncryptionDecryptionBaseEngine):
 class FernetEngine(EncryptionDecryptionBaseEngine):
     """Provide Fernet encryption and decryption methods."""
 
-    def _initialize_engine(self, parent_class_key):
-        self.secret_key = base64.urlsafe_b64encode(parent_class_key)
-        self.fernet = Fernet(self.secret_key)
-
-    def encrypt(self, value):
+    def encrypt(self, value, key):
         if not isinstance(value, str):
             value = repr(value)
         if isinstance(value, str):
             value = str(value)
         value = value.encode()
-        encrypted = self.fernet.encrypt(value)
-        return encrypted.decode('utf-8')
+        secret_key = self._derive_key(key)
+        fernet = Fernet(base64.urlsafe_b64encode(secret_key))
+        encrypted = self._key_fingerprint(secret_key) + fernet.encrypt(value)
+        return base64.b64encode(encrypted).decode('utf-8')
 
-    def decrypt(self, value):
+    def decrypt(self, value, key):
         if isinstance(value, str):
             value = str(value)
-        decrypted = self.fernet.decrypt(value.encode())
+        secret_key = self._derive_key(key)
+        decrypted = base64.b64decode(value)
+        fingerprint = decrypted[: self.KEY_FINGERPRINT_BYTES]
+        decrypted = decrypted[self.KEY_FINGERPRINT_BYTES :]
+        if not hmac.compare_digest(fingerprint, self._key_fingerprint(secret_key)):
+            raise ValueError('Invalid decryption key')
+        fernet = Fernet(base64.urlsafe_b64encode(secret_key))
+        decrypted = fernet.decrypt(decrypted)
         if not isinstance(decrypted, str):
             decrypted = decrypted.decode('utf-8')
         return decrypted
@@ -372,14 +418,13 @@ class StringEncryptedType(TypeDecorator, ScalarCoercible):
     def key(self, value):
         self._key = value
 
-    def _update_key(self):
-        key = self._key() if callable(self._key) else self._key
-        self.engine._update_key(key)
+    def _get_key(self):
+        return self._key() if callable(self._key) else self._key
 
     def process_bind_param(self, value, dialect):
         """Encrypt a value on the way in."""
         if value is not None:
-            self._update_key()
+            key = self._get_key()
 
             try:
                 value = self.underlying_type.process_bind_param(value, dialect)
@@ -398,13 +443,13 @@ class StringEncryptedType(TypeDecorator, ScalarCoercible):
                 elif issubclass(type_, JSONType):
                     value = json.dumps(value)
 
-            return self.engine.encrypt(value)
+            return self.engine.encrypt(value, key)
 
     def process_result_value(self, value, dialect):
         """Decrypt value on the way out."""
         if value is not None:
-            self._update_key()
-            decrypted_value = self.engine.decrypt(value)
+            key = self._get_key()
+            decrypted_value = self.engine.decrypt(value, key)
 
             try:
                 return self.underlying_type.process_result_value(
